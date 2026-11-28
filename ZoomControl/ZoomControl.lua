@@ -1,29 +1,36 @@
 -- Zoom Control
--- Adjusts the cameraDistanceMaxZoomFactor CVar with +/- buttons, a reset
--- button and a user-defined list of zoom steps. Values are shown as percent:
--- 100% = factor 1.0, 334% = factor 3.34.
+-- Moves the camera between zoom steps with +/- buttons and a reset button.
+-- Zoom levels are percent of the game's normal max distance:
+--   100% = 15 yards, 50% = 7.5 yards, 334% = 50 yards.
+-- The highest step also sets the cameraDistanceMaxZoomFactor CVar, so the
+-- camera (and the mouse wheel) can zoom out that far.
 
 local ADDON_NAME = ...
 
 local CVAR = "cameraDistanceMaxZoomFactor"
-local EPSILON = 0.5 -- percent; values closer than this count as equal
+local BASE_DISTANCE = 15 -- yards at 100% (factor 1.0)
+local EPSILON = 1        -- percent; levels closer than this count as equal
+local TARGET_GRACE = 1   -- seconds to trust our own target while the camera moves
+local POLL_INTERVAL = 0.1
 
 local GetCVarRaw = (C_CVar and C_CVar.GetCVar) or GetCVar
 local SetCVarRaw = (C_CVar and C_CVar.SetCVar) or SetCVar
 
 local DEFAULT_DB = {
-    steps = { 100, 150, 200, 250, 300, 334 },
+    steps = { 25, 50, 75, 100, 150, 200, 250, 300, 334 },
     resetPercent = 100,
     showWidget = true,
     locked = false,
     -- position = { point, relativePoint, x, y }  (set when the bar is moved)
-    -- percent  = last value picked with this addon, re-applied at login
 }
+local DB_VERSION = 2
+local V1_DEFAULT_STEPS = { 100, 150, 200, 250, 300, 334 }
 
 local db               -- ZoomControlDB
-local widget           -- on-screen [-] 334% [+] [Reset] bar
+local widget           -- on-screen [-] 100% [+] [Reset] bar
 local panel            -- options panel
 local settingsCategory -- Settings API category, when available
+local lastTarget, lastTargetTime
 local Refresh, RefreshPanel
 
 ---------------------------------------------------------------------------
@@ -46,15 +53,16 @@ local function FormatPercent(p)
     return string.format("%.1f%%", p)
 end
 
--- "334", "334%" and "3.34" all mean 334%. Numbers of 10 or less are read as
--- a raw factor, so values copied from /console work as well.
+-- "75%" and "75" mean 75%. Bare numbers under 10 are the game's factor, so
+-- "3.34" (as typed in /console) means 334% and "0.5" means 50%.
 local function ParsePercent(text)
-    local s = tostring(text or ""):gsub("%%", "")
-    local n = tonumber(s:match("^%s*(.-)%s*$"))
-    if not n or n <= 0 then
+    local s = tostring(text or "")
+    local hasPercentSign = s:find("%", 1, true) ~= nil
+    local n = tonumber((s:gsub("%%", "")):match("^%s*(.-)%s*$"))
+    if not n or n < 0 then
         return nil
     end
-    if n <= 10 then
+    if n < 10 and not hasPercentSign then
         n = n * 100
     end
     return Round1(n)
@@ -83,7 +91,7 @@ end
 local function StepsToString(steps)
     local parts = {}
     for i, p in ipairs(steps) do
-        parts[i] = (FormatPercent(p):gsub("%%", ""))
+        parts[i] = FormatPercent(p)
     end
     return table.concat(parts, ", ")
 end
@@ -96,39 +104,130 @@ local function CopyList(list)
     return t
 end
 
----------------------------------------------------------------------------
--- Zoom logic
----------------------------------------------------------------------------
-
-local function GetPercent()
-    local ok, value = pcall(GetCVarRaw, CVAR)
-    local n = ok and tonumber(value)
-    return n and n * 100 or nil
+local function SameList(a, b)
+    if type(a) ~= "table" or #a ~= #b then
+        return false
+    end
+    for i = 1, #b do
+        if a[i] ~= b[i] then
+            return false
+        end
+    end
+    return true
 end
 
-local function ApplyPercent(p, quiet)
-    p = Round1(p)
-    SetCVarRaw(CVAR, tostring(p / 100))
-    local actual = GetPercent()
-    db.percent = actual and Round1(actual) or p
-    if not quiet and actual and math.abs(actual - p) >= EPSILON then
-        Print(string.format("The game capped %s at %s.", FormatPercent(p), FormatPercent(actual)))
+---------------------------------------------------------------------------
+-- Camera and CVar
+---------------------------------------------------------------------------
+
+local function GetFactor()
+    local ok, value = pcall(GetCVarRaw, CVAR)
+    return ok and tonumber(value) or nil
+end
+
+-- Current camera distance in yards, or nil if the game won't tell us.
+local function ReadZoom()
+    if not GetCameraZoom then
+        return nil
     end
+    local ok, z = pcall(GetCameraZoom)
+    if not ok or (issecretvalue and issecretvalue(z)) or type(z) ~= "number" or z < 0 then
+        return nil
+    end
+    return z
+end
+
+-- The level we're at, or heading to. Right after a click the camera is still
+-- moving, so trust our own target for a moment.
+local function CurrentLevel()
+    if lastTarget and GetTime() - lastTargetTime < TARGET_GRACE then
+        return lastTarget
+    end
+    local z = ReadZoom()
+    return z and z / BASE_DISTANCE * 100 or nil
+end
+
+-- Show a step's exact value when the camera is at that step (e.g. the game
+-- stops at 50 yards, which reads as 333.3% for a 334% step).
+local function DisplayLevel(level)
+    for _, step in ipairs(db.steps) do
+        if math.abs(step - level) < EPSILON then
+            return FormatPercent(step)
+        end
+    end
+    return string.format("%d%%", math.floor(level + 0.5))
+end
+
+local function MaxLevel()
+    local factor = GetFactor()
+    return factor and factor * 100 or nil
+end
+
+-- Raise (or lower) the max zoom distance to the highest step.
+local function ApplyCap(quiet)
+    local want = math.max(100, db.steps[#db.steps])
+    local have = MaxLevel()
+    if not have or math.abs(have - want) >= 0.05 then
+        SetCVarRaw(CVAR, tostring(want / 100))
+        have = MaxLevel()
+    end
+    if not quiet and have and math.abs(have - want) >= EPSILON then
+        Print(string.format("This game version stops at %s, so higher steps won't zoom out further.",
+            FormatPercent(have)))
+    end
+end
+
+local function MoveCameraTo(level)
+    if not (CameraZoomIn and CameraZoomOut) then
+        return
+    end
+    local target = level / 100 * BASE_DISTANCE
+    local function move()
+        local current = ReadZoom()
+        if not current then
+            return
+        end
+        local delta = target - current
+        if delta > 0.05 then
+            pcall(CameraZoomOut, delta)
+        elseif delta < -0.05 then
+            pcall(CameraZoomIn, -delta)
+        end
+    end
+    -- Wait a frame so a max-distance change made just before has taken effect.
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0, move)
+    else
+        move()
+    end
+end
+
+local function GoTo(level, quiet)
+    ApplyCap(true)
+    local max = MaxLevel()
+    if max and level > max + EPSILON then
+        if not quiet then
+            Print(string.format("Max zoom is %s. Add a higher step to zoom out further.", FormatPercent(max)))
+        end
+        level = max
+    end
+    lastTarget, lastTargetTime = level, GetTime()
+    MoveCameraTo(level)
     Refresh()
 end
 
--- Next step above (direction > 0) or below (direction < 0) the current value.
-local function FindStep(direction, current)
+-- Next step above (direction > 0) or below (direction < 0) a level.
+local function FindStep(direction, level)
     local steps = db.steps
     if direction > 0 then
         for i = 1, #steps do
-            if steps[i] > current + EPSILON then
+            if steps[i] > level + EPSILON then
                 return steps[i]
             end
         end
     else
         for i = #steps, 1, -1 do
-            if steps[i] < current - EPSILON then
+            if steps[i] < level - EPSILON then
                 return steps[i]
             end
         end
@@ -136,10 +235,10 @@ local function FindStep(direction, current)
 end
 
 local function Step(direction)
-    local current = GetPercent()
+    local current = CurrentLevel()
     local target = current and FindStep(direction, current)
     if target then
-        ApplyPercent(target)
+        GoTo(target, true)
     end
 end
 
@@ -152,17 +251,18 @@ local function StepDown()
 end
 
 local function Reset()
-    ApplyPercent(db.resetPercent)
+    GoTo(db.resetPercent)
 end
 
 local function SetSteps(text)
     local steps, bad = ParseSteps(text)
     if not steps then
-        Print("Could not read \"" .. tostring(bad) .. "\". Use numbers like: 100, 150, 200, 334")
+        Print("Could not read \"" .. tostring(bad) .. "\". Use numbers like: 50, 100, 150, 334")
         return false
     end
     db.steps = steps
     Print("Zoom steps: " .. StepsToString(steps))
+    ApplyCap(false)
     Refresh()
     return true
 end
@@ -170,11 +270,11 @@ end
 local function SetResetValue(text)
     local p = ParsePercent(text)
     if not p then
-        Print("Could not read \"" .. tostring(text) .. "\". Use a number like 100 or 1.0")
+        Print("Could not read \"" .. tostring(text) .. "\". Use a number like 100")
         return false
     end
     db.resetPercent = p
-    Print("Reset value: " .. FormatPercent(p))
+    Print("Reset goes to " .. FormatPercent(p))
     Refresh()
     return true
 end
@@ -215,7 +315,7 @@ end
 
 local function StepTooltip(direction)
     return function()
-        local current = GetPercent()
+        local current = CurrentLevel()
         local target = current and FindStep(direction, current)
         return target and ("Go to " .. FormatPercent(target)) or nil
     end
@@ -281,7 +381,7 @@ local function CreateWidget()
     f.minus:SetPoint("LEFT", f, "LEFT", 6, 0)
     f.minus:SetText("-")
     f.minus:SetScript("OnClick", StepDown)
-    SetTooltip(f.minus, "Zoom step down", StepTooltip(-1))
+    SetTooltip(f.minus, "Zoom in", StepTooltip(-1))
 
     f.value = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     f.value:SetPoint("LEFT", f.minus, "RIGHT", 2, 0)
@@ -293,7 +393,7 @@ local function CreateWidget()
     f.plus:SetPoint("LEFT", f.value, "RIGHT", 2, 0)
     f.plus:SetText("+")
     f.plus:SetScript("OnClick", StepUp)
-    SetTooltip(f.plus, "Zoom step up", StepTooltip(1))
+    SetTooltip(f.plus, "Zoom out", StepTooltip(1))
 
     f.reset = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     f.reset:SetSize(52, 22)
@@ -301,7 +401,7 @@ local function CreateWidget()
     f.reset:SetText(RESET or "Reset")
     f.reset:SetScript("OnClick", Reset)
     SetTooltip(f.reset, "Reset zoom", function()
-        return "Set to " .. FormatPercent(db.resetPercent)
+        return "Go to " .. FormatPercent(db.resetPercent)
     end)
 
     RestorePosition(f)
@@ -365,7 +465,8 @@ local function CreatePanel()
     title:SetPoint("TOPLEFT", 16, -16)
 
     local desc = CreateLabel(panel,
-        "Sets the maximum camera distance (" .. CVAR .. "). 100% is a factor of 1.0 and 334% is 3.34.",
+        "100% is the game's normal max camera distance (15 yards). Lower zooms in, higher zooms out. "
+        .. "Your highest step is also how far you can zoom out with the mouse wheel.",
         "GameFontHighlightSmall")
     desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
     desc:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
@@ -392,14 +493,14 @@ local function CreatePanel()
     reset:SetScript("OnClick", Reset)
 
     -- Zoom steps
-    local stepsLabel = CreateLabel(panel, "Zoom steps for the + and - buttons (%)")
+    local stepsLabel = CreateLabel(panel, "Zoom steps for the + and - buttons")
     stepsLabel:SetPoint("TOPLEFT", minus, "BOTTOMLEFT", 0, -24)
 
-    panel.stepsBox = CreateInput(panel, 320, SetSteps)
+    panel.stepsBox = CreateInput(panel, 360, SetSteps)
     panel.stepsBox:SetPoint("TOPLEFT", stepsLabel, "BOTTOMLEFT", 6, -8)
 
     local stepsHint = CreateLabel(panel,
-        "Separate values with commas or spaces. 334 and 3.34 both mean 334%.",
+        "Separate with commas or spaces. 0% is first person. 334 and 3.34 both mean 334%.",
         "GameFontHighlightSmall")
     stepsHint:SetPoint("TOPLEFT", panel.stepsBox, "BOTTOMLEFT", -6, -6)
 
@@ -408,14 +509,12 @@ local function CreatePanel()
     defaults:SetPoint("TOPLEFT", stepsHint, "BOTTOMLEFT", 0, -8)
     defaults:SetText("Restore default steps")
     defaults:SetScript("OnClick", function()
-        db.steps = CopyList(DEFAULT_DB.steps)
-        Print("Zoom steps: " .. StepsToString(db.steps))
-        Refresh()
+        SetSteps(StepsToString(DEFAULT_DB.steps))
         RefreshPanel()
     end)
 
     -- Reset value
-    local resetLabel = CreateLabel(panel, "Value used by the Reset button (%)")
+    local resetLabel = CreateLabel(panel, "Zoom level for the Reset button")
     resetLabel:SetPoint("TOPLEFT", defaults, "BOTTOMLEFT", 0, -24)
 
     panel.resetBox = CreateInput(panel, 80, SetResetValue)
@@ -463,20 +562,23 @@ Refresh = function()
     if not db then
         return
     end
-    local current = GetPercent()
+    local current = CurrentLevel()
+    local text = current and DisplayLevel(current) or "?"
     if widget then
         widget:SetShown(db.showWidget)
-        widget.value:SetText(current and FormatPercent(current) or "?")
+        widget.value:SetText(text)
         widget.minus:SetEnabled(current ~= nil and FindStep(-1, current) ~= nil)
         widget.plus:SetEnabled(current ~= nil and FindStep(1, current) ~= nil)
     end
     if panel and panel:IsShown() then
-        if current then
-            panel.current:SetText(string.format("Current: %s  (%s %s)",
-                FormatPercent(current), CVAR, tostring(Round1(current) / 100)))
-        else
-            panel.current:SetText("Current: unknown")
-        end
+        local z = ReadZoom()
+        local max = MaxLevel()
+        panel.current:SetText(string.format("Camera: %s%s\nMax zoom-out: %s  (%s %s)",
+            text,
+            z and string.format("  (%.1f yards)", z) or "",
+            max and FormatPercent(max) or "?",
+            CVAR,
+            max and tostring(Round1(max) / 100) or "?"))
     end
 end
 
@@ -485,7 +587,7 @@ RefreshPanel = function()
         return
     end
     panel.stepsBox:SetText(StepsToString(db.steps))
-    panel.resetBox:SetText((FormatPercent(db.resetPercent):gsub("%%", "")))
+    panel.resetBox:SetText(FormatPercent(db.resetPercent))
     panel.showCheck:SetChecked(db.showWidget)
     panel.lockCheck:SetChecked(db.locked)
     Refresh()
@@ -496,14 +598,14 @@ end
 ---------------------------------------------------------------------------
 
 local function PrintHelp()
-    local current = GetPercent()
-    Print("Current zoom: " .. (current and FormatPercent(current) or "unknown")
+    local current = CurrentLevel()
+    Print("Zoom: " .. (current and DisplayLevel(current) or "unknown")
         .. "   Steps: " .. StepsToString(db.steps))
-    Print("/zoom +  or  /zoom -   step up / down")
-    Print("/zoom reset   go to " .. FormatPercent(db.resetPercent))
-    Print("/zoom 250  or  /zoom 2.5   set an exact value")
-    Print("/zoom steps 100 150 200 260 334   set the steps")
-    Print("/zoom resetvalue 100   set what Reset goes to")
+    Print("/zoom +  or  /zoom -   zoom out / in to the next step")
+    Print("/zoom reset   zoom to " .. FormatPercent(db.resetPercent))
+    Print("/zoom 75   zoom to an exact level")
+    Print("/zoom steps 25 50 75 100 150 200 334   set the steps (highest = max zoom-out)")
+    Print("/zoom resetvalue 100   set what Reset zooms to")
     Print("/zoom show | hide | lock | unlock | config")
 end
 
@@ -515,9 +617,9 @@ SlashCmdList.ZOOMCONTROL = function(msg)
 
     if cmd == "" or cmd == "help" then
         PrintHelp()
-    elseif cmd == "+" or cmd == "up" then
+    elseif cmd == "+" or cmd == "out" or cmd == "up" then
         StepUp()
-    elseif cmd == "-" or cmd == "down" then
+    elseif cmd == "-" or cmd == "in" or cmd == "down" then
         StepDown()
     elseif cmd == "reset" then
         Reset()
@@ -529,7 +631,7 @@ SlashCmdList.ZOOMCONTROL = function(msg)
         end
     elseif cmd == "resetvalue" then
         if rest == "" then
-            Print("Reset value: " .. FormatPercent(db.resetPercent))
+            Print("Reset goes to " .. FormatPercent(db.resetPercent))
         else
             SetResetValue(rest)
         end
@@ -544,7 +646,7 @@ SlashCmdList.ZOOMCONTROL = function(msg)
     else
         local p = ParsePercent(cmd)
         if p then
-            ApplyPercent(p)
+            GoTo(p)
         else
             Print("Unknown command \"" .. cmd .. "\". Type /zoom for help.")
         end
@@ -559,40 +661,54 @@ end
 -- Events
 ---------------------------------------------------------------------------
 
+local function LoadDB()
+    ZoomControlDB = ZoomControlDB or {}
+    db = ZoomControlDB
+    if (db.version or 1) < DB_VERSION then
+        -- 1.0 stored the CVar value; zoom levels now move the camera instead.
+        if SameList(db.steps, V1_DEFAULT_STEPS) then
+            db.steps = nil
+        end
+        db.percent = nil
+        db.version = DB_VERSION
+    end
+    for key, value in pairs(DEFAULT_DB) do
+        if db[key] == nil then
+            db[key] = type(value) == "table" and CopyList(value) or value
+        end
+    end
+    if type(db.steps) ~= "table" or #db.steps == 0 then
+        db.steps = CopyList(DEFAULT_DB.steps)
+    end
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
-events:RegisterEvent("CVAR_UPDATE")
 events:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" then
         if arg1 ~= ADDON_NAME then
             return
         end
-        ZoomControlDB = ZoomControlDB or {}
-        db = ZoomControlDB
-        for key, value in pairs(DEFAULT_DB) do
-            if db[key] == nil then
-                db[key] = type(value) == "table" and CopyList(value) or value
-            end
-        end
-        if type(db.steps) ~= "table" or #db.steps == 0 then
-            db.steps = CopyList(DEFAULT_DB.steps)
-        end
+        LoadDB()
         self:UnregisterEvent("ADDON_LOADED")
     elseif event == "PLAYER_LOGIN" then
         CreateWidget()
         CreatePanel()
-        Refresh()
+        -- Follow the camera so the bar also updates when you use the mouse wheel.
+        local elapsed = 0
+        self:SetScript("OnUpdate", function(_, dt)
+            elapsed = elapsed + dt
+            if elapsed >= POLL_INTERVAL then
+                elapsed = 0
+                Refresh()
+            end
+        end)
     elseif event == "PLAYER_ENTERING_WORLD" then
-        -- The game does not always keep this CVar between sessions, so put
-        -- back the last value picked with the addon.
-        if db.percent then
-            ApplyPercent(db.percent, true)
-        end
-        self:UnregisterEvent("PLAYER_ENTERING_WORLD")
-    elseif event == "CVAR_UPDATE" then
-        -- Keeps the bar in sync with /console changes or other addons.
+        -- The game doesn't always keep the max distance between sessions.
+        ApplyCap(true)
         Refresh()
+        self:UnregisterEvent("PLAYER_ENTERING_WORLD")
     end
 end)
