@@ -1,0 +1,11 @@
+<Bindings>
+    <Binding name="ZOOMCONTROL_STEP_UP" header="ZOOMCONTROL" category="ADDONS">
+        ZoomControl_StepUp()
+    </Binding>
+    <Binding name="ZOOMCONTROL_STEP_DOWN" category="ADDONS">
+        ZoomControl_StepDown()
+    </Binding>
+    <Binding name="ZOOMCONTROL_RESET" category="ADDONS">
+        ZoomControl_Reset()
+    </Binding>
+</Bindings>
