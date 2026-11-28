@@ -1,0 +1,7 @@
+## Interface: 16001, 11509, 20506, 38002, 50504, 120007
+## Title: Zoom Control
+## Notes: Change max camera zoom (cameraDistanceMaxZoomFactor) with +/- buttons, a reset button and your own zoom steps.
+## Version: 1.0.0
+## SavedVariables: ZoomControlDB
+
+ZoomControl.lua
